@@ -27,7 +27,7 @@ export type MonitorSource =
 // Replaces the bare process-only `dir`/`off` that lived on MonitorState.
 export type SourceRuntime =
 	| { kind: "process"; dir: string; off: Record<string, number> }
-	| { kind: "file"; off: number }
+	| { kind: "file"; off: number | undefined } // undefined: waiting to seed EOF
 	| { kind: "probe"; lastRunAt: number; hits: number };
 
 /** What one poll observed this tick. The engine turns this into matches/teardown. */
@@ -71,8 +71,8 @@ export function streamsOf(stream: "stdout" | "stderr" | "both"): Array<"stdout" 
 	return stream === "both" ? ["stdout", "stderr"] : [stream];
 }
 
-// Byte size of a remote file, or 0 if it does not exist (a missing file is normal
-// for process logs before the first write and for file sources pre-rotation).
+// Process-log EOF seed. Preserve the historical zero fallback for process logs;
+// standalone file sources must distinguish unknown sizes from truncation.
 export async function wcBytes(t: SshTarget, file: string): Promise<number> {
 	const r = await runRemoteCommand(t, `wc -c < ${shQuote(file)} 2>/dev/null || echo 0`, { timeout: 20, login: false });
 	return r.code === 0 ? Number.parseInt(r.stdout.toString().trim(), 10) || 0 : 0;
@@ -169,6 +169,33 @@ const ProcessSourceDriver: SourceDriver = {
 
 // --- file source -----------------------------------------------------------
 
+async function fileSize(t: SshTarget, file: string): Promise<number | "missing" | undefined> {
+	// A failed existence test alone also covers inaccessible paths. Only report
+	// missing if the nearest existing ancestor is a searchable directory.
+	const cmd = `f=${shQuote(file)}
+if [[ -e "$f" || -L "$f" ]]; then
+  wc -c < "$f"
+else
+  p=\${f%/*}
+  while [[ -n "$p" && ! -e "$p" && ! -L "$p" ]]; do p=\${p%/*}; done
+  [[ -d "\${p:-/}" && -x "\${p:-/}" ]] && printf 'missing\\n'
+fi`;
+	const r = await runRemoteCommand(t, cmd, { timeout: 20, login: false }).catch(() => undefined);
+	if (!r || r.code !== 0 || r.timedOut || r.signal) return undefined;
+	const out = r.stdout.toString().trim();
+	if (out === "missing") return "missing";
+	if (!/^\d+$/.test(out)) return undefined;
+	const size = Number(out);
+	return Number.isSafeInteger(size) ? size : undefined;
+}
+
+async function fileRuntime(t: SshTarget, path: string): Promise<SourceRuntime> {
+	const size = await fileSize(t, path);
+	// Unknown needs a later EOF seed; a known missing file can be read from its
+	// start when created. Neither attach nor rehydrate should replay old lines.
+	return { kind: "file", off: size === "missing" ? 0 : size };
+}
+
 const FileSourceDriver: SourceDriver = {
 	async validate(_t, source) {
 		if (source.kind !== "file") return;
@@ -179,30 +206,34 @@ const FileSourceDriver: SourceDriver = {
 	},
 	async initRuntime(t, source) {
 		if (source.kind !== "file") return { kind: "file", off: 0 };
-		// Seek to current EOF so historical lines do not re-fire.
-		return { kind: "file", off: await wcBytes(t, source.path) };
+		return fileRuntime(t, source.path);
 	},
 	async rehydrateRuntime(t, source) {
 		if (source.kind !== "file") return { kind: "file", off: 0 };
 		// Defensive: a hand-edited/corrupt persisted file path that isn't absolute is
 		// dropped by the rehydrate loop's catch rather than wc'd against the login cwd.
 		if (!source.path.startsWith("/")) throw new Error(`file source path must be absolute, got "${source.path}".`);
-		return { kind: "file", off: await wcBytes(t, source.path) };
+		return fileRuntime(t, source.path);
 	},
 	async poll(t, source, srt, opts) {
 		if (source.kind !== "file" || srt.kind !== "file") return {};
 		// A latched one-shot probes nothing here (no liveness to track) and keeps its
 		// offset frozen so a pattern re-arm re-scans the lines logged while latched.
 		if (!opts.readDeltas) return {};
-		// Detect rotation/truncation: if the file is now smaller than our offset (default
-		// logrotate mv+recreate, or copytruncate to 0), the absolute byte offset is stale
-		// — reset to 0 so we re-read the fresh file from its start instead of going blind
-		// until it regrows past the old offset (§2.4 logrotate-tolerated).
-		const size = await wcBytes(t, source.path);
+		const size = await fileSize(t, source.path);
+		if (size === undefined) return {}; // No observation; keep the cursor intact.
+		if (size === "missing") {
+			// After a confirmed gap, even a longer replacement starts at byte zero.
+			srt.off = 0;
+			return {};
+		}
+		if (srt.off === undefined) {
+			// Recover from an unknown initial size without sending historical lines.
+			srt.off = size;
+			return {};
+		}
+		// A measured shrink (including a real zero) also invalidates the old offset.
 		if (size < srt.off) srt.off = 0;
-		// fetchDelta tolerates a missing file (returns no lines, offset unchanged), so an
-		// absent file is handled transparently and re-read when it reappears. A file
-		// source never ends or vanishes — only an explicit remove tears it down.
 		const { lines, nextOff } = await fetchDelta(t, source.path, srt.off);
 		if (nextOff !== srt.off) srt.off = nextOff;
 		return { matches: lines.map((line) => ({ line })) };
